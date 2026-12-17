@@ -1,0 +1,19 @@
+{
+  "name": "金門港口船隻即時地圖",
+  "short_name": "金門船隻",
+  "description": "金門與對岸港口周邊船隻 AIS 即時位置，資料來源交通部 TDX。",
+  "lang": "zh-Hant",
+  "start_url": ".",
+  "scope": ".",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#2471a3",
+  "icons": [
+    {
+      "src": "icons/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

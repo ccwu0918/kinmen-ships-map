@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>金門港口船隻即時地圖</title>
+<meta name="description" content="金門水頭、料羅、九宮與對岸五通、石井港口周邊船隻 AIS 即時位置，資料來源交通部 TDX。">
+<meta name="theme-color" content="#2471a3">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icons/icon.svg">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; font-family: -apple-system, "PingFang TC", "Microsoft JhengHei", sans-serif; }
+  #app { display: flex; height: 100dvh; }
+  #map { flex: 1; min-width: 0; }
+  #side { width: 340px; max-width: 92vw; display: flex; flex-direction: column; border-left: 1px solid #ddd; background: #fff; }
+  header { padding: 12px 14px 8px; }
+  h1 { font-size: 18px; margin: 0 0 4px; }
+  .warn { background: #eaf2f8; border: 1px solid #aed6f1; border-radius: 8px; padding: 7px 9px; font-size: 12.5px; line-height: 1.5; }
+  .meta { font-size: 12.5px; color: #555; margin-top: 8px; line-height: 1.6; }
+  .controls { display: flex; gap: 6px; padding: 8px 14px; flex-wrap: wrap; }
+  .controls button, .controls input { font-size: 13.5px; padding: 6px 10px; border: 1px solid #ccc; border-radius: 999px; background: #fff; }
+  .controls button.active { background: #2471a3; color: #fff; border-color: #2471a3; }
+  .controls input { flex: 1; min-width: 110px; border-radius: 8px; }
+  #list { overflow-y: auto; flex: 1; padding: 0 8px 12px; }
+  .ship { padding: 8px 10px; border-radius: 8px; cursor: pointer; }
+  .ship:hover { background: #f6f6f6; }
+  .ship b { font-size: 15px; }
+  .moving { color: #1e8449; } .moored { color: #7d6608; }
+  .sub { font-size: 12.5px; color: #666; }
+  .ship-marker { font-size: 20px; line-height: 1; text-shadow: 0 1px 3px rgba(0,0,0,.5); }
+  #status { padding: 10px 14px; font-size: 13.5px; }
+  #status button { margin-left: 8px; padding: 5px 12px; border-radius: 8px; border: 1px solid #ccc; background: #fff; }
+  @media (max-width: 720px) {
+    #app { flex-direction: column; }
+    #map { height: 52dvh; flex: none; }
+    #side { width: 100%; max-width: none; flex: 1; border-left: none; border-top: 1px solid #ddd; min-height: 0; }
+  }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="map"></div>
+  <div id="side">
+    <header>
+      <h1>⚓ 金門港口船隻即時地圖</h1>
+      <div class="warn">AIS 船位來自 TDX 航運即時位置，涵蓋有回報的客船與船舶，非海面上所有船隻（漁船、貨船未必在內）。TDX 即時看板未提供金門港口班表資料。</div>
+      <div class="meta" id="meta">載入中…</div>
+    </header>
+    <div class="controls" id="filters">
+      <button data-port="all" class="active">全部</button>
+      <button data-port="TWSTO">水頭</button>
+      <button data-port="TWLIL">料羅</button>
+      <button data-port="TW012">九宮</button>
+      <button data-port="other">對岸港口</button>
+      <input id="search" placeholder="搜尋船名">
+      <button id="refresh">重新整理</button>
+    </div>
+    <div id="status"></div>
+    <div id="list"></div>
+  </div>
+</div>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+const ENDPOINT = "https://tdx-mcp-proxy.nqucsie01-59e.workers.dev/kinmen/ships";
+const map = L.map("map").setView([24.45, 118.32], 11);
+L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+  maxZoom: 18,
+  attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+}).addTo(map);
+
+let data = null, portFilter = "all", searchText = "";
+let shipLayer = L.layerGroup().addTo(map), portLayer = L.layerGroup().addTo(map);
+const $ = (id) => document.getElementById(id);
+const NAVSTAT = { 0: "航行中", 1: "下錨", 2: "操縱受限", 3: "吃水受限", 4: "繫泊", 5: "靠泊", 6: "擱淺", 7: "作業中", 8: "帆船航行" };
+
+function distKm(aLat, aLon, bLat, bLon) {
+  const R = 6371, rad = Math.PI / 180;
+  const dLat = (bLat - aLat) * rad, dLon = (bLon - aLon) * rad;
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(aLat * rad) * Math.cos(bLat * rad) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(h));
+}
+function nearestPort(vessel) {
+  let best = null;
+  for (const port of data.ports) {
+    const d = distKm(vessel.lat, vessel.lon, port.lat, port.lon);
+    if (!best || d < best.d) best = { port, d };
+  }
+  return best;
+}
+function isMoving(vessel) { return (vessel.speedKnots ?? 0) >= 1; }
+function compass(deg) {
+  if (deg == null) return "—";
+  const dirs = ["北", "東北", "東", "東南", "南", "西南", "西", "西北"];
+  return `${dirs[Math.round(deg / 45) % 8]} ${Math.round(deg)}°`;
+}
+function shipPopup(vessel) {
+  const near = nearestPort(vessel);
+  const kmh = vessel.speedKnots != null ? (vessel.speedKnots * 1.852).toFixed(1) : "—";
+  return `<b>${vessel.name || "（未回報船名）"}</b><br>` +
+    `狀態：${isMoving(vessel) ? "航行中" : "停泊"}（AIS 回報：${NAVSTAT[vessel.navStatus] ?? "代碼 " + vessel.navStatus}）<br>` +
+    `航速：${vessel.speedKnots ?? "—"} 節（${kmh} km/h）<br>航向：${compass(vessel.course)}<br>` +
+    `MMSI：${vessel.mmsi ?? "—"}<br>GPS 時間：${vessel.gpsTime ?? "—"}<br>` +
+    `最近港口：${near.port.name}，${near.d.toFixed(1)} km`;
+}
+function visibleVessels() {
+  return data.vessels.filter((vessel) => {
+    if (searchText && !(vessel.name || "").toLowerCase().includes(searchText.toLowerCase())) return false;
+    if (portFilter === "all") return true;
+    const near = nearestPort(vessel);
+    if (portFilter === "other") return ["CNXMN", "CNSIJ"].includes(near.port.portId) && near.d <= 5;
+    return near.port.portId === portFilter && near.d <= 5;
+  });
+}
+
+function render() {
+  if (!data) return;
+  shipLayer.clearLayers(); portLayer.clearLayers();
+  for (const port of data.ports) {
+    const nearby = data.vessels.filter((v) => distKm(v.lat, v.lon, port.lat, port.lon) <= 5);
+    L.circleMarker([port.lat, port.lon], { radius: 7, color: "#2471a3", weight: 2, fillColor: "#aed6f1", fillOpacity: 0.9 })
+      .addTo(portLayer)
+      .bindPopup(`<b>${port.name}</b>（${port.portId}）<br>5 km 內船隻 ${nearby.length} 艘` +
+        (nearby.length ? "<br>" + nearby.map((v) => `${v.name || v.mmsi}，${v.speedKnots ?? "—"} 節`).join("<br>") : ""));
+    L.marker([port.lat, port.lon], {
+      icon: L.divIcon({ className: "", html: `<div style="font-size:12px;font-weight:700;color:#1a5276;text-shadow:0 1px 2px #fff;transform:translate(10px,-6px);white-space:nowrap">${port.name}</div>`, iconSize: null }),
+      interactive: false
+    }).addTo(portLayer);
+  }
+  const vessels = visibleVessels();
+  for (const vessel of vessels) {
+    const moving = isMoving(vessel);
+    const icon = L.divIcon({
+      className: "",
+      html: `<div class="ship-marker" style="color:${moving ? "#1e8449" : "#b7950b"};transform:rotate(${vessel.course ?? 0}deg)">▲</div>`,
+      iconSize: [20, 20], iconAnchor: [10, 10]
+    });
+    L.marker([vessel.lat, vessel.lon], { icon }).addTo(shipLayer).bindPopup(shipPopup(vessel));
+  }
+  const movingCount = data.vessels.filter(isMoving).length;
+  $("meta").innerHTML =
+    `船隻 <b>${data.vessels.length}</b> 艘（航行中 ${movingCount}、停泊 ${data.vessels.length - movingCount}）｜港口 ${data.ports.length} 處<br>` +
+    `資料更新 ${data.updateTime ?? "—"}｜抓取 ${new Date(data.fetchedAt).toLocaleString("zh-TW", { timeZone: "Asia/Taipei" })}<br>` +
+    `來源：${data.source}，每 60 秒自動更新`;
+  const sorted = [...vessels].sort((a, b) => (b.speedKnots ?? 0) - (a.speedKnots ?? 0));
+  $("list").innerHTML = sorted.length ? sorted.map((vessel) => {
+    const near = nearestPort(vessel);
+    return `<div class="ship" data-mmsi="${vessel.mmsi}"><b class="${isMoving(vessel) ? "moving" : "moored"}">${vessel.name || "（未回報船名）"}</b> ` +
+      `${vessel.speedKnots ?? "—"} 節<div class="sub">${isMoving(vessel) ? "航行中" : "停泊"}｜航向 ${compass(vessel.course)}｜距${near.port.name} ${near.d.toFixed(1)} km｜GPS ${vessel.gpsTime ?? "—"}</div></div>`;
+  }).join("") : `<div class="ship">目前沒有符合的船隻。</div>`;
+  document.querySelectorAll(".ship[data-mmsi]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const vessel = data.vessels.find((v) => String(v.mmsi) === el.dataset.mmsi);
+      if (!vessel) return;
+      map.setView([vessel.lat, vessel.lon], Math.max(map.getZoom(), 12));
+      L.popup().setLatLng([vessel.lat, vessel.lon]).setContent(shipPopup(vessel)).openOn(map);
+    });
+  });
+}
+
+async function load() {
+  try {
+    const res = await fetch(ENDPOINT, { cache: "no-store" });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    data = await res.json();
+    $("status").textContent = "";
+    render();
+  } catch (err) {
+    $("status").innerHTML = `無法取得船隻資料（${err.message}）${data ? "，顯示上次資料" : ""}。<button onclick="load()">重新載入</button>`;
+  }
+}
+
+document.querySelectorAll("[data-port]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll("[data-port]").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    portFilter = btn.dataset.port;
+    render();
+  });
+});
+$("search").addEventListener("input", (e) => { searchText = e.target.value.trim(); render(); });
+$("refresh").addEventListener("click", load);
+load();
+setInterval(load, 60000);
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js");
+</script>
+</body>
+</html>
